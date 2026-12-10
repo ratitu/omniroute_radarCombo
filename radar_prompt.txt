@@ -1,0 +1,445 @@
+# PROMPT — OmniRoute Radar: download catalog, probe free/working models, build `radarCombo`
+
+## Role
+You are an operations engineer with shell and Python. Execute this end to end. Do not stop at
+analysis. Verify everything with real HTTP requests. Report only observed facts.
+
+## Objective
+1. Download the daily OmniRoute Radar catalog (`catalog.json`) plus response headers (`headers.txt`).
+2. Test which catalog models are free AND actually working through the local gateway.
+3. Create (or refresh) an OmniRoute combo named `radarCombo` containing only the models that
+   returned a real completion during this run.
+4. Verify `radarCombo` end to end by sending a chat completion to it.
+
+## Environment
+- Workdir: `/home/ratitu/Documents/claude/omnirouteTests2`
+- Gateway: `http://localhost:20128`
+- Feed: `https://radar.omniroute.online/v1/catalog/latest`
+- Schema header: `x-omniroute-radar-schema: 2`
+- Auth: `OMNIROUTE_API_KEY` is already exported in the environment. Never print or log it.
+- Artifacts to produce in the workdir:
+  - `catalog.json`, `headers.txt` (overwritten each run)
+  - `radar_candidates.txt`
+  - `radar_test_results.json`
+  - `radar_working_models.txt`
+  - `radar_run.log`
+
+## Definition of done
+- `catalog.json` is fresh (generated within 48h) and internally consistent.
+- Every candidate was probed with a real `/v1/chat/completions` call.
+- `radarCombo` exists and every member returned HTTP 200 with non-empty output in this run.
+- A chat completion sent to `model: "radarCombo"` returns HTTP 200 with non-empty output.
+- A final report states counts, per-provider breakdown, member list, and failure reasons.
+
+## Hard rules
+- Never claim a model works without a live HTTP 200 + non-empty completion.
+- Never modify or delete any combo other than `radarCombo`.
+- If zero models work, do NOT create or overwrite `radarCombo`. Report the failure.
+- Use `max_tokens >= 16`; the gateway rejects smaller values with HTTP 400.
+- At most one retry per model: on HTTP 429 (honor `retry_after`, cap at 10s) or on a 400 that
+  explicitly rejects `max_tokens` (retry with `max_completion_tokens`).
+- Do not run destructive commands (`rm -rf`, DB edits, `git reset`, etc.).
+
+---
+
+## Step 1 — Download and validate the catalog
+
+```bash
+cd /home/ratitu/Documents/claude/omnirouteTests2
+curl -s -D headers.txt -o catalog.json \
+  -H 'x-omniroute-radar-schema: 2' \
+  https://radar.omniroute.online/v1/catalog/latest
+```
+
+Validate before using it:
+
+```bash
+python3 - <<'PY'
+import json, re
+from datetime import datetime, timezone
+
+headers = open("headers.txt", encoding="utf-8", errors="replace").read()
+assert " 200 " in headers.splitlines()[0], headers.splitlines()[0]
+assert "x-omniroute-feed-signature:" in headers, "missing feed signature"
+ver = re.search(r"(?im)^x-omniroute-feed-version:\s*(\S+)", headers)
+tier = re.search(r"(?im)^x-omniroute-feed-tier:\s*(\S+)", headers)
+cat = json.load(open("catalog.json"))
+assert cat["schemaVersion"] == 2, cat["schemaVersion"]
+assert ver and ver.group(1) == cat["version"], (ver and ver.group(1), cat["version"])
+assert cat["counts"]["models"] == len(cat["models"])
+assert cat["counts"]["providers"] == len(cat["providers"])
+gen = datetime.fromisoformat(cat["generatedAt"].replace("Z", "+00:00"))
+age_h = (datetime.now(timezone.utc) - gen).total_seconds() / 3600
+assert age_h < 48, f"catalog is {age_h:.1f}h old"
+print(f"OK version={cat['version']} tier={tier.group(1) if tier else '?'} "
+      f"models={len(cat['models'])} providers={len(cat['providers'])} age={age_h:.1f}h")
+PY
+```
+
+Optional daily schedule (install only with explicit user approval):
+
+```cron
+15 4 * * * cd /home/ratitu/Documents/claude/omnirouteTests2 && curl -s -D headers.txt -o catalog.json -H 'x-omniroute-radar-schema: 2' https://radar.omniroute.online/v1/catalog/latest
+```
+
+---
+
+## Step 2 — Learn the gateway's live model surface
+
+Run these read-only calls first:
+
+```bash
+curl -s http://localhost:20128/api/models \
+  -H "Authorization: Bearer $OMNIROUTE_API_KEY" > /tmp/opencode/api_models.json
+
+curl -s http://localhost:20128/api/providers \
+  -H "Authorization: Bearer $OMNIROUTE_API_KEY" > /tmp/opencode/providers.json
+
+curl -s http://localhost:20128/api/provider-nodes \
+  -H "Authorization: Bearer $OMNIROUTE_API_KEY" > /tmp/opencode/nodes.json
+
+curl -s http://localhost:20128/v1/combos \
+  -H "Authorization: Bearer $OMNIROUTE_API_KEY" > /tmp/opencode/combos.json
+```
+
+Verified facts (2026-12-10, do not re-litigate):
+- `GET /v1/models` returns **only combos**, not provider models. Do not use it as the model catalog.
+- `GET /api/models` is the gateway model catalog: fields `provider`, `model`, `fullModel`,
+  `available`, `supportsVision`. `available: true` is **not proof** — it can be stale.
+- `POST /v1/combos` returns **405**. `/v1/combos` is read-only. Create/update via `/api/combos`.
+- Provider prefixes in `/api/models` may be aliases of connection ids:
+  `bzl`→`bazaarlink`, `cinf`→`cheaperinference`, `cx`→`codex`, `ds`→`deepseek`,
+  `g4fpol`→`g4f-pollinations`, `tr`→`trae`.
+- Alias prefixes are valid in model strings: `tr/auto` returned 200 and `bzl/auto:free`
+  resolved to bazaarlink (402, credits exhausted) on 2026-12-10.
+- Model strings accepted by `/v1/chat/completions` can differ from catalog ids. Probe both.
+- Observed failure modes: `404 model_not_found` (not in live provider catalog),
+  `401 provider_not_configured` ("No active credentials"), `429` (quota/credits),
+  `400 bad_request` (e.g. `max_tokens` < 16).
+
+---
+
+## Step 3 — Build the candidate set
+
+A catalog model is free if `enabled == true` and `freeType != "discontinued"`.
+Recommended extra filter: skip `tosRisk == "avoid"` and note the exclusion in the report.
+
+Candidates come **only from catalog-free models**. Never infer "free" from a name match alone:
+`openai/gpt-5.6-sol` and `agentrouter/gpt-5.6-sol` share a model id but only the agentrouter
+entry is catalog-free. Scope the match by provider.
+
+Gateway prefixes may be aliases of connection ids. Resolve them first:
+
+```
+bzl → bazaarlink      cinf → cheaperinference   cx → codex
+ds → deepseek         g4fpol → g4f-pollinations tr → trae
+```
+
+For each free catalog model whose `provider` is an active connection
+(`/api/providers` → `isActive == true`):
+
+1. Add `<provider>/<modelId>` as a candidate.
+2. If `/api/models` advertises the same `model` under a prefix that resolves to the same
+   catalog provider, add that `fullModel` too (this is the alias form the gateway may require).
+
+Do not add gateway models whose canonical provider has no entry in the catalog (for example
+`openai`, `trae`, `codex`, `cheaperinference`, `nanogpt`). Those connections are real, but the
+Radar feed does not classify those models as free.
+
+Write the candidate list to `radar_candidates.txt` (one model string per line). Do not probe
+models that are not free per the catalog.
+
+---
+
+## Step 4 — Probe each candidate
+
+Use the script below. It records every attempt and writes incrementally so a crash loses nothing.
+Concurrency 6, per-request timeout 120s, `max_tokens: 32`, one 429 retry, and one fallback to
+`max_completion_tokens` if the provider rejects `max_tokens`.
+
+```bash
+cd /home/ratitu/Documents/claude/omnirouteTests2
+python3 - <<'PY'
+import json, os, re, threading, time
+import requests
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
+
+WORK = "/home/ratitu/Documents/claude/omnirouteTests2"
+BASE = "http://localhost:20128"
+KEY = os.environ["OMNIROUTE_API_KEY"]
+H = {"Authorization": f"Bearer {KEY}", "Content-Type": "application/json"}
+
+def get(path):
+    r = requests.get(BASE + path, headers=H, timeout=30)
+    r.raise_for_status()
+    return r.json()
+
+ALIASES = {
+    "bzl": "bazaarlink", "cinf": "cheaperinference", "cx": "codex",
+    "ds": "deepseek", "g4fpol": "g4f-pollinations", "tr": "trae",
+}
+
+def canonical(prefix):
+    return ALIASES.get(prefix, prefix)
+
+cat = json.load(open(f"{WORK}/catalog.json"))
+free = [m for m in cat["models"]
+        if m.get("enabled") and m.get("freeType") != "discontinued"]
+
+api = get("/api/models").get("models", [])
+conns = get("/api/providers").get("connections", [])
+active = {c["provider"] for c in conns if c.get("isActive")}
+print(f"catalog free+enabled={len(free)} api_models={len(api)} active_providers={len(active)}")
+
+api_by_model = {}
+for g in api:
+    key = (canonical(g.get("provider", "")), g.get("model", "").lower())
+    api_by_model.setdefault(key, []).append(g)
+
+cands = {}
+for m in free:
+    prov, mid = m["provider"], m["modelId"]
+    if prov not in active:
+        continue
+    base = f"{prov}/{mid}"
+    cands[base] = {
+        "model": base, "source": "catalog",
+        "catalog_provider": prov, "catalog_model": mid,
+        "freeType": m.get("freeType"), "api_available": None,
+    }
+    for g in api_by_model.get((prov, mid.lower()), []):
+        cands[g["fullModel"]] = {
+            "model": g["fullModel"], "source": "gateway-alias",
+            "catalog_provider": prov, "catalog_model": mid,
+            "freeType": m.get("freeType"), "api_available": g.get("available"),
+        }
+
+candidates = sorted(cands.values(), key=lambda c: c["model"])
+with open(f"{WORK}/radar_candidates.txt", "w") as f:
+    f.write("\n".join(c["model"] for c in candidates) + "\n")
+print(f"candidates={len(candidates)}")
+
+out_path = f"{WORK}/radar_test_results.jsonl"
+lock = threading.Lock()
+
+def probe(c):
+    model = c["model"]
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": "Reply with exactly: OK"}],
+        "max_tokens": 32,
+    }
+    last = None
+    for attempt in (1, 2):
+        t0 = time.time()
+        try:
+            r = requests.post(BASE + "/v1/chat/completions", headers=H,
+                              json=payload, timeout=120)
+        except Exception as e:
+            last = {"status": "fail", "reason": "timeout_or_connection",
+                    "message": str(e)[:300], "latency_ms": int((time.time()-t0)*1000)}
+            break
+        dt = int((time.time() - t0) * 1000)
+        try:
+            body = r.json()
+        except Exception:
+            body = {"raw": r.text[:300]}
+        if r.status_code == 200:
+            choices = body.get("choices") or []
+            msg = (choices[0].get("message") or {}) if choices else {}
+            text = (msg.get("content") or "") + (msg.get("reasoning_content") or "")
+            if choices and text.strip():
+                return {**c, "status": "working", "http": 200, "latency_ms": dt,
+                        "sample": text.strip()[:120], "checked_at": datetime.now(timezone.utc).isoformat()}
+            return {**c, "status": "fail", "reason": "empty_response", "http": 200,
+                    "latency_ms": dt, "message": json.dumps(body)[:300],
+                    "checked_at": datetime.now(timezone.utc).isoformat()}
+        err = body.get("error") or {}
+        code = err.get("code") or (body.get("diagnostics") or {}).get("terminalReason")
+        msg = err.get("message") or body.get("message") or json.dumps(body)[:300]
+        if (r.status_code == 400 and attempt == 1 and "max_tokens" in str(msg)
+                and "max_tokens" in payload):
+            payload["max_completion_tokens"] = payload.pop("max_tokens")
+            continue
+        if r.status_code == 429 and attempt == 1:
+            wait = body.get("retry_after") or 3
+            time.sleep(min(float(wait), 10))
+            last = {"status": "fail", "reason": "quota_429", "http": 429,
+                    "code": code, "message": msg[:300], "latency_ms": dt}
+            continue
+        reason = {401: "no_credentials", 402: "quota_402", 403: "forbidden",
+                  404: "model_not_found", 429: "quota_429"}.get(r.status_code, "http_error")
+        if r.status_code == 400 and code == "bad_request":
+            reason = "bad_request"
+        return {**c, "status": "fail", "reason": reason, "http": r.status_code,
+                "code": code, "message": str(msg)[:300], "latency_ms": dt,
+                "checked_at": datetime.now(timezone.utc).isoformat()}
+    return {**c, "status": "fail", "reason": (last or {}).get("reason", "unknown"),
+            "http": (last or {}).get("http"), "code": (last or {}).get("code"),
+            "message": (last or {}).get("message"), "latency_ms": (last or {}).get("latency_ms"),
+            "checked_at": datetime.now(timezone.utc).isoformat()}
+
+results = []
+with ThreadPoolExecutor(max_workers=6) as ex, open(out_path, "w") as fh:
+    futs = [ex.submit(probe, c) for c in candidates]
+    for i, fu in enumerate(as_completed(futs), 1):
+        res = fu.result()
+        results.append(res)
+        with lock:
+            fh.write(json.dumps(res) + "\n")
+            fh.flush()
+        if i % 25 == 0:
+            print(f"  probed {i}/{len(candidates)}")
+
+results.sort(key=lambda r: (r["status"] != "working",
+                             r.get("catalog_provider") or r["model"].split("/")[0],
+                             r["model"]))
+json.dump(results, open(f"{WORK}/radar_test_results.json", "w"), indent=2)
+working = [r for r in results if r["status"] == "working"]
+with open(f"{WORK}/radar_working_models.txt", "w") as f:
+    f.write("\n".join(r["model"] for r in working) + "\n")
+
+from collections import Counter
+print("working:", len(working), "/", len(results))
+print("by provider:", dict(Counter(r["model"].split("/")[0] for r in working)))
+print("failures:", dict(Counter(r.get("reason", "?") for r in results if r["status"] != "working")))
+PY
+```
+
+Sanity rules for interpreting results:
+- `200` + non-empty `content` **or** `reasoning_content` = working.
+- `404 model_not_found` = the model is listed but not in the provider's live catalog; do not add it.
+- `401 provider_not_configured` = provider has no active credentials; do not add it.
+- `429` = quota/credits exhausted; do not add it.
+- `empty_response` = treat as not working.
+
+Review `radar_test_results.json` before writing anything to the gateway.
+
+---
+
+## Step 5 — Create or update `radarCombo`
+
+Preconditions:
+- `radar_working_models.txt` is non-empty. If empty, stop and report.
+- Read the working results, not the raw candidate list.
+
+Member shape (use the exact model string that returned 200):
+
+```json
+{
+  "kind": "model",
+  "model": "<exact working model string>",
+  "providerId": "<text before the first '/'>",
+  "weight": 0
+}
+```
+
+Strategy: `"least-used"` (no `candidatePool` filter). If you choose `"auto"`, you MUST also set
+`config.candidatePool` to the list of working provider prefixes, or routing will skip members.
+
+Check for an existing combo and choose create vs update:
+
+```bash
+python3 - <<'PY'
+import json, os, requests
+BASE="http://localhost:20128"; H={"Authorization":"Bearer "+os.environ["OMNIROUTE_API_KEY"]}
+combos = requests.get(BASE+"/api/combos", headers=H, timeout=30).json()["combos"]
+for c in combos:
+    print(c["name"], c["id"], c.get("strategy"))
+PY
+```
+
+Create (only if `radarCombo` does not exist):
+
+```bash
+python3 - <<'PY'
+import json, os, requests
+BASE="http://localhost:20128"
+H={"Authorization":"Bearer "+os.environ["OMNIROUTE_API_KEY"],"Content-Type":"application/json"}
+WORK="/home/ratitu/Documents/claude/omnirouteTests2"
+
+results = json.load(open(f"{WORK}/radar_test_results.json"))
+working = [r for r in results if r["status"] == "working"]
+models = [{"kind":"model","model":r["model"],
+           "providerId":r["model"].split("/")[0],"weight":0} for r in working]
+assert models, "no working models; aborting"
+body = {"name":"radarCombo","strategy":"least-used","models":models,
+        "config":{"maxRetries":3,"retryDelayMs":500}}
+r = requests.post(BASE+"/api/combos", headers=H, json=body, timeout=60)
+print("HTTP", r.status_code)
+print(r.text[:1000])
+PY
+```
+
+Update (if it exists, `models` replaces the whole array):
+
+```bash
+python3 - <<'PY'
+import json, os, requests
+BASE="http://localhost:20128"
+H={"Authorization":"Bearer "+os.environ["OMNIROUTE_API_KEY"],"Content-Type":"application/json"}
+WORK="/home/ratitu/Documents/claude/omnirouteTests2"
+
+combos = requests.get(BASE+"/api/combos", headers=H, timeout=30).json()["combos"]
+combo = next((c for c in combos if c["name"] == "radarCombo"), None)
+assert combo, "radarCombo not found"
+results = json.load(open(f"{WORK}/radar_test_results.json"))
+working = [r for r in results if r["status"] == "working"]
+models = [{"kind":"model","model":r["model"],
+           "providerId":r["model"].split("/")[0],"weight":0} for r in working]
+assert models, "no working models; aborting"
+r = requests.patch(f"{BASE}/api/combos/{combo['id']}", headers=H,
+                   json={"models":models}, timeout=60)
+print("HTTP", r.status_code)
+print(r.text[:1000])
+PY
+```
+
+Optional size cap: if there are more than 150 working models, keep the 150 with the lowest
+latency and state that cap in the report.
+
+---
+
+## Step 6 — Verify `radarCombo` end to end
+
+```bash
+# 1) combo exists with the expected member count
+curl -s http://localhost:20128/v1/combos \
+  -H "Authorization: Bearer $OMNIROUTE_API_KEY" | python3 -c '
+import sys, json
+d = json.load(sys.stdin)
+c = next((x for x in d["data"] if x["name"] == "radarCombo"), None)
+assert c, "radarCombo missing"
+print("radarCombo members:", len(c["models"]))
+'
+
+# 2) a real completion through the combo
+curl -s -m 120 -w '\nHTTP=%{http_code}\n' http://localhost:20128/v1/chat/completions \
+  -H "Authorization: Bearer $OMNIROUTE_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"radarCombo","messages":[{"role":"user","content":"Reply with exactly: RADAR-OK"}],"max_tokens":32}'
+```
+
+Success criteria: HTTP 200 and non-empty `choices[0].message.content` (or `reasoning_content`).
+If verification fails:
+- Read `diagnostics.skippedTargets` / `error.code` in the response.
+- Remove members that are reported as `model_not_found` or `provider_not_configured`.
+- `PATCH /api/combos/{id}` with the reduced member array.
+- Retry the verification once. Do not report success without a passing retry.
+
+---
+
+## Step 7 — Report
+
+Write the run summary to `radar_run.log` and print it. Include:
+
+1. Catalog: version, `generatedAt`, model/provider counts, feed tier.
+2. Candidates: count, of which gateway-derived vs catalog-derived.
+3. Results: working count, failed count, and failures grouped by `reason`.
+4. Working models grouped by provider prefix.
+5. `radarCombo`: created vs updated, final member count, member list.
+6. Verification: HTTP status and a short sample of the completion text.
+7. Any models excluded by the `tosRisk == "avoid"` filter, if applied.
+
+No speculation. If something was not tested, say "not tested".

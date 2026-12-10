@@ -1,0 +1,6 @@
+gemini/gemini-2.5-flash
+openrouter/liquid/lfm-3-1.7b:free
+openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free
+openrouter/nvidia/nemotron-3-ultra-550b-a55b:free
+openrouter/nvidia/nemotron-3.5-lightning:free
+openrouter/nvidia/nemotron-3.5-super-vl:free

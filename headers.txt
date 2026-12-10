@@ -1,0 +1,17 @@
+HTTP/2 200 
+Access-Control-Allow-Origin: *
+Age: 2088
+Cache-Control: public, max-age=300
+Content-Disposition: inline; filename="catalog.json"
+Content-Encoding: br
+Content-Type: application/json; charset=utf-8
+Date: Thu, 10 Dec 2026 23:04:50 GMT
+Server: Vercel
+Strict-Transport-Security: max-age=63072000
+X-Content-Type-Options: nosniff
+X-Omniroute-Feed-Signature: sipg2uakk2Goc01d6HlUkzZNLcnwvZ9UHl34DKvgV0xtlWpj0WblUerCF40jZzbV+bohgyodWFs+cVTaNUOIDQ==
+X-Omniroute-Feed-Tier: community
+X-Omniroute-Feed-Version: 2026.12.10.1443
+X-Vercel-Cache: HIT
+X-Vercel-Id: gru1::q59rw-1796943890594-df5d9f726542
+Transfer-Encoding: chunked
